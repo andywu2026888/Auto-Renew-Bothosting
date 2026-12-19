@@ -265,7 +265,7 @@ function boxFromTokenInput() {
 var hit = findWidget(document) || boxFromTokenInput();
 if (!hit) return null;
 var hr = hit.getBoundingClientRect();
-return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2)};
+return {cx: Math.round(hr.x + 21), cy: Math.round(hr.y + Math.min(hr.height / 2, 33))};
 """
 
 # Turnstile 脚本异步渲染，轮询等待组件出现
@@ -340,13 +340,15 @@ def _click_turnstile(sb, locate_timeout=10) -> bool:
 
     try:
         wi = jsr(sb, "return '' + (window.screenX || 0) + '|' + (window.screenY || 0) + '|' +"
-                    " window.outerHeight + '|' + window.innerHeight;", "")
+                    " window.outerHeight + '|' + window.innerHeight + '|' +"
+                    " window.outerWidth + '|' + window.innerWidth;", "")
         parts = str(wi).split("|")
         sx, sy = int(parts[0] or 0), int(parts[1] or 0)
         bar = int(parts[2] or 800) - int(parts[3] or 768)
-        ax = int(coords["cx"]) + sx
+        ox = max(0, (int(parts[4] or 0) - int(parts[5] or 0)) // 2)
+        ax = int(coords["cx"]) + sx + ox
         ay = int(coords["cy"]) + sy + bar
-        print(f"🖱️ 底层点击 Turnstile ({ax}, {ay})")
+        print(f"🖱️ 底层点击 Turnstile ({ax}, {ay})  [sx={sx} sy={sy} ox={ox} bar={bar}]")
         _xdotool_click(ax, ay)
         time.sleep(3)
         return True
@@ -626,43 +628,82 @@ def do_discord_login(sb) -> bool:
 
 
 # 方式3: 邮箱+密码登录（eooce 版移植；SESSION_TOKEN 与 Discord 都失效时的兜底）
+def _open_and_fill_password_form(sb):
+    """打开登录页并填好邮箱+密码，等待 Turnstile 出现。返回 (form_ok, ts_found)"""
+    print("🌐 访问 https://bot-hosting.net/login")
+    sb.open("https://bot-hosting.net/login")
+    sb.wait_for_ready_state_complete()
+    sb.sleep(3)
+    dismiss_consent(sb)
+    sb.click('button[type="submit"]')  # 点击 Continue with email 按钮
+    sb.sleep(12)  # 等待页面加载
+    try:
+        sb.wait_for_element('input[type="email"]', timeout=15)
+    except Exception:
+        print("❌ 页面未加载出登录表单")
+        shot(sb, "password_form_fail.png")
+        return False, False
+    dismiss_consent(sb)
+    print("📧 填写邮箱...")
+    sb.input('input[type="email"]', EMAIL)
+    sb.sleep(1)
+    print("🔑 填写密码...")
+    sb.input('input[type="password"]', PASSWORD)
+    sb.sleep(3)
+    ts_found = wait_turnstile_present(sb)
+    return True, ts_found
+
+
 def do_password_login(sb) -> bool:
     """用 EMAIL + PASSWORD 走表单登录 bot-hosting.net"""
     print("\n🔑 通过邮箱+密码登录...")
     try:
-        print("🌐 访问 https://bot-hosting.net/login")
-        sb.open("https://bot-hosting.net/login")
-        sb.wait_for_ready_state_complete()
-        sb.sleep(3)
-        dismiss_consent(sb)
-        sb.click('button[type="submit"]')  # 点击 Continue with email 按钮
-        sb.sleep(12)  # 等待页面加载
-        print("📧 填写邮箱...")
-        sb.input('input[type="email"]', EMAIL)
-        sb.sleep(1)
-        print("🔑 填写密码...")
-        sb.input('input[type="password"]', PASSWORD)
-        sb.sleep(3)
-        if wait_turnstile_present(sb):
-            if not solve_turnstile(sb, timeout=90, tag="登录 Turnstile", first_wait=8):
-                print("❌ 登录界面的 Turnstile 验证失败，尝试兜底点击...")
-                try:
-                    sb.cdp.click_captcha()  # 再次尝试点击 Turnstile 验证
-                    sb.sleep(4)
-                except Exception as e:
-                    print(f"⚠️ 兜底点击失败: {e}")
-        else:
-            print("ℹ️ 未检测到 Turnstile")
-        sb.sleep(1)
-        sb.click('button[type="submit"]')  # 点击登录按钮
-        print("🖱️ 提交登录按钮")
-        sb.sleep(6)  # 等待页面加载
-        sb.wait_for_ready_state_complete()
-        current_url = open_billings(sb)
-        if is_billings_url(current_url):
-            print("✅ Password 登录成功, 当前已到达账单页")
-            return True
-        print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
+        for page_try in range(1, 4):
+            if page_try > 1:
+                print(f"\n🔁 第 {page_try} 次重新加载登录页（重置 Turnstile）...")
+                sb.sleep(2)
+
+            form_ok, ts_found = _open_and_fill_password_form(sb)
+            if not form_ok:
+                continue
+
+            src = (sb.get_page_source() or "").lower()
+            if ts_found:
+                if not solve_turnstile(sb, timeout=90, tag="登录 Turnstile", first_wait=8):
+                    # 没有 token 时绝不能提交表单：网站会跳回 /login?error=disconnect（2026-12-19 日志）
+                    print("⚠️ 本轮登录页 Turnstile 未通过，准备重载登录页获取新的验证...")
+                    shot(sb, f"login_turnstile_fail_{page_try}.png")
+                    continue
+                if not turnstile_token(sb):
+                    print("❌ Turnstile 未拿到 token，不提交表单")
+                    shot(sb, "login_no_token.png")
+                    continue
+            else:
+                if "cf-turnstile" in src or "challenges.cloudflare.com" in src:
+                    print("⚠️ 源码中存在 Turnstile 标记但控件未出现，按本轮失败重载")
+                    continue
+                print("ℹ️ 未检测到 Turnstile（页面无 Turnstile 标记）")
+
+            print("🖱️ 提交登录按钮")
+            sb.click('button[type="submit"]')  # 点击登录按钮
+            sb.sleep(6)  # 等待页面加载
+            sb.wait_for_ready_state_complete()
+            try:
+                alert_text = jsr(sb, "var e=document.querySelector('p.alert[role=alert], [role=alert]');"
+                                     " return e ? ((e.innerText || '').trim()) : '';", "")
+                if alert_text:
+                    print(f"📩 页面提示: {alert_text}")
+            except Exception:
+                pass
+            current_url = open_billings(sb)
+            if is_billings_url(current_url):
+                print("✅ Password 登录成功, 当前已到达账单页")
+                return True
+            print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
+            return False
+
+        print("❌ 登录界面的 Turnstile 验证失败（已重载 3 次页面）")
+        shot(sb, "login_turnstile_fail.png")
         return False
     except Exception as e:
         print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
@@ -869,7 +910,10 @@ def main():
     PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1080"
     HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true"
 
-    sb_kwargs = {"uc": True, "headless": HEADLESS}
+    # 2026-12-19 修复：Xvfb 无 GPU 时 Chrome 没有 WebGL，Cloudflare Turnstile 点完也不发 token。
+    # 启用 SwiftShader 软件 WebGL（与 Katabump 修复一致）。
+    SB_GL_ARGS = "--enable-unsafe-swiftshader,--use-gl=angle,--use-angle=swiftshader"
+    sb_kwargs = {"uc": True, "headless": HEADLESS, "chromium_arg": SB_GL_ARGS}
 
     if IS_PROXY:
         print(f"🔗 挂载代理: {PROXY_SERVER}")
@@ -880,6 +924,15 @@ def main():
     global _LOGIN_METHOD
 
     with SB(**sb_kwargs) as sb:
+        try:
+            webgl = jsr(sb, "var c=document.createElement('canvas');var g=c.getContext('webgl')||c.getContext('experimental-webgl');"
+                            "if(!g)return 'NO_WEBGL';var e=g.getExtension('WEBGL_debug_renderer_info');"
+                            "return e?g.getParameter(e.UNMASKED_RENDERER_WEBGL):'OK';", "UNKNOWN")
+            print(f"🧪 WebGL 渲染器: {webgl}")
+            if str(webgl) == "NO_WEBGL":
+                print("⚠️ WebGL 不可用，Turnstile 很可能无法通过！")
+        except Exception as e:
+            print(f"⚠️ WebGL 自检失败: {e}")
         try:
             ip = get_current_ip(PROXY_SERVER if IS_PROXY else "")
             print(f"📍 当前出口IP: {ip}")
