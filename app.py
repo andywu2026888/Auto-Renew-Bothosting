@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import os, re, sys, time, json, random, ctypes, requests, subprocess
+import os, re, sys, time, json, random, base64, ctypes, requests, subprocess
 import urllib.request, urllib.parse, urllib.error
 from datetime import datetime
 from seleniumbase import SB
@@ -152,35 +152,30 @@ def format_notification(status: str, extra: str = "", error: str = "", expiry_da
     lines.append(f"⏱️ 登录时间: {now}")
     return "\n".join(lines)
 
-# 等待Turnstile验证通过（以 cf-turnstile-response token 是否生成为准，页面文字判断不可靠）
-_TOKEN_JS = "Array.from(document.querySelectorAll('input[name=cf-turnstile-response]')).map(i => i.value || '').join('').length"
 
-def turnstile_token_len(sb) -> int:
-    try:
-        t = turnstile_token(sb)
-        if t:
-            return len(t)
-    except Exception:
-        pass
-    try:
-        n = js_eval(sb, _TOKEN_JS)
-        return int(n) if isinstance(n, (int, float)) else 0
-    except Exception:
-        return 0
+# ====================== Turnstile 处理 ======================
+# 判定是否通过的唯一标准：input[name=cf-turnstile-response] 里真的出现了 token
 
-def wait_for_turnstile_pass(sb, timeout=30):
-    start = time.time()
-    while time.time() - start < timeout:
-        n = turnstile_token_len(sb)
-        if n > 0:
-            print(f"✅ Turnstile 验证已通过 (token_len={n})")
-            return True
-        sb.sleep(1)
-    print("❌ Turnstile token 仍为空")
-    return False
+TURNSTILE_TOKEN_JS = r"""
+try {
+  if (window.turnstile && window.turnstile.getResponse) {
+    var t = window.turnstile.getResponse();
+    if (t) return t;
+  }
+} catch (e) {}
+var els = document.querySelectorAll('input[name="cf-turnstile-response"]');
+for (var i = 0; i < els.length; i++) { if (els[i].value) return els[i].value; }
+return '';
+"""
 
-# ===== Turnstile 求解（移植自 gxrxlc 版，已验证可用） =====
+TURNSTILE_EXISTS_JS = r"""
+return document.querySelector(
+    'input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile'
+) !== null;
+"""
+
 def jsr(sb, script, default=None, errors=None):
+    """执行带 return 的脚本片段（兼容普通 Selenium 模式与 UC/CDP 模式）。"""
     try:
         result = sb.execute_script(script)
         return default if result is None else result
@@ -195,90 +190,295 @@ def jsr(sb, script, default=None, errors=None):
                 errors.append(f"cdp.evaluate: {type(e2).__name__}: {e2}")
             return default
 
-# Turnstile 定位失败时的现场诊断快照
-def diag_turnstile_dom(sb, errors=None):
-    snap = jsr(sb, """
-        var out = [];
-        var ifr = document.querySelectorAll('iframe');
-        out.push('top-doc iframes: ' + ifr.length);
-        for (var i = 0; i < ifr.length; i++) {
-            var r = ifr[i].getBoundingClientRect();
-            out.push('iframe w=' + Math.round(r.width) + ' h=' + Math.round(r.height) + ' src=' + (ifr[i].src || '').slice(0, 90));
-        }
-        var ts = document.querySelectorAll('[class*="turnstile"], [id*="turnstile"], input[name="cf-turnstile-response"]');
-        out.push('turnstile-ish elements: ' + ts.length);
-        for (var j = 0; j < ts.length; j++) {
-            var rr = ts[j].getBoundingClientRect();
-            var cls = (typeof ts[j].className === 'string') ? ts[j].className : (ts[j].getAttribute('class') || '');
-            out.push(' - ' + ts[j].tagName + ' class=' + cls + ' w=' + Math.round(rr.width) + ' h=' + Math.round(rr.height));
-        }
-        out.push('window.turnstile=' + (typeof window.turnstile) + ' readyState=' + document.readyState);
-        return out.join('\\n');
-    """, "")
-    for line in str(snap).splitlines():
-        print("   [diag] " + line)
-    if errors:
-        for err in errors:
-            print("   [diag][exec-error] " + str(err)[:200])
 
-#  页面注入脚本
-# Turnstile token（官方 JS 接口 或 表单隐藏域），未通过时为空串
-TURNSTILE_TOKEN_JS = """
-try { if (window.turnstile && window.turnstile.getResponse) {
-        var t = window.turnstile.getResponse(); if (t) return t; } } catch (e) {}
-var el = document.querySelector('input[name="cf-turnstile-response"]');
-return el ? (el.value || '') : '';
-"""
+def js_eval(sb, expr: str):
+    """兼容普通 Selenium 模式与 UC/CDP 模式执行 JS 并取回结果。
+    CDP 模式下顶层不能写 return（会报 Illegal return statement），
+    所以统一用 JSON.stringify 包一层，先试带 return，失败再试不带 return。"""
+    wrapped = f"JSON.stringify(({expr}))"
+    last_err = None
+    for code in (f"return {wrapped};", wrapped):
+        try:
+            res = sb.execute_script(code)
+            if res is None:
+                continue
+            if isinstance(res, str):
+                try:
+                    return json.loads(res)
+                except Exception:
+                    return res
+            return res
+        except Exception as e:
+            last_err = e
+    cdp = getattr(sb, "cdp", None)
+    if cdp is not None and hasattr(cdp, "evaluate"):
+        try:
+            res = cdp.evaluate(wrapped)
+            return json.loads(res) if isinstance(res, str) else res
+        except Exception as e:
+            last_err = e
+    raise RuntimeError(str(last_err).splitlines()[0] if last_err else "JS 无返回值")
 
-TURNSTILE_EXISTS_JS = """
-return document.querySelector(
-    'input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile'
-) !== null;
-"""
-TS_COORDS_JS = """
-function findWidget(root) {
-    var els = root.querySelectorAll(
-        'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [id*="cf-chl"]');
-    for (var i = 0; i < els.length; i++) {
-        var r = els[i].getBoundingClientRect();
-        if (r.width > 50 && r.height > 20) return els[i];
-    }
-    var all = root.querySelectorAll('*');
-    for (var j = 0; j < all.length; j++) {
-        if (all[j].shadowRoot) {
-            var f = findWidget(all[j].shadowRoot);
-            if (f) return f;
-        }
-    }
-    return null;
-}
-function boxFromTokenInput() {
-    var el = document.querySelector('input[name="cf-turnstile-response"]');
-    var cur = el ? el.parentElement : null;
-    for (var k = 0; k < 6 && cur; k++) {
-        var r = cur.getBoundingClientRect();
-        if (r.width > 100 && r.width < 600 && r.height > 30 && r.height < 140) return cur;
-        cur = cur.parentElement;
-    }
-    return null;
-}
-var hit = findWidget(document) || boxFromTokenInput();
-if (!hit) return null;
-var hr = hit.getBoundingClientRect();
-return {cx: Math.round(hr.x + 21), cy: Math.round(hr.y + Math.min(hr.height / 2, 33))};
-"""
 
-# Turnstile 脚本异步渲染，轮询等待组件出现
-def wait_turnstile_present(sb, timeout=12):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if jsr(sb, TURNSTILE_EXISTS_JS, False):
-            return True
-        time.sleep(1)
+def turnstile_token(sb) -> str:
+    token = jsr(sb, TURNSTILE_TOKEN_JS, "")
+    return token if isinstance(token, str) else ""
+
+
+def turnstile_token_len(sb) -> int:
+    t = turnstile_token(sb)
+    return len(t) if t else 0
+
+
+def _wait_token(sb, seconds: float) -> int:
+    """在 seconds 秒内轮询 token，拿到就返回长度，否则返回 0。"""
+    end = time.time() + seconds
+    while True:
+        n = turnstile_token_len(sb)
+        if n:
+            return n
+        if time.time() >= end:
+            return 0
+        time.sleep(0.5)
+
+
+def wait_for_turnstile_pass(sb, timeout=30):
+    n = _wait_token(sb, timeout)
+    if n:
+        print(f"✅ Turnstile 验证已通过 (token_len={n})")
+        return True
+    print("❌ Turnstile token 仍为空")
     return False
+
+
+# 在顶层文档（含 open shadow root）里找 Turnstile 控件；找不到就退回到 token 隐藏域的容器
+_TS_FINDER = r"""
+  const __vis = el => {
+    const r = el.getBoundingClientRect();
+    if (r.width < 50 || r.height < 20) return false;
+    const s = getComputedStyle(el);
+    return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+  };
+  const __find = root => {
+    const els = root.querySelectorAll('iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [id*="cf-chl"]');
+    for (const el of els) if (__vis(el)) return el;
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) { const f = __find(el.shadowRoot); if (f) return f; }
+    }
+    return null;
+  };
+  let __w = __find(document);
+  if (!__w) {
+    const inp = document.querySelector('input[name="cf-turnstile-response"]');
+    let cur = inp ? inp.parentElement : null;
+    for (let k = 0; k < 6 && cur; k++) {
+      const r = cur.getBoundingClientRect();
+      if (r.width > 100 && r.width < 600 && r.height > 30 && r.height < 160) { __w = cur; break; }
+      cur = cur.parentElement;
+    }
+  }
+"""
+
+# 关键修复 1：先把控件滚动到视口正中。控件在首屏之外时，旧代码算出来的 y 会超出视口，
+# 点击落在页面外，永远点不到复选框（日志里坐标一直不变就是这个现象）。
+_TS_SCROLL_JS = "(() => {" + _TS_FINDER + r"""
+  if (!__w) return {found: false};
+  __w.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+  return {found: true};
+})()"""
+
+_TS_RECT_JS = "(() => {" + _TS_FINDER + r"""
+  if (!__w) return null;
+  const r = __w.getBoundingClientRect();
+  return {
+    x: r.left, y: r.top, w: r.width, h: r.height,
+    vw: window.innerWidth, vh: window.innerHeight,
+    sx: window.screenX, sy: window.screenY,
+    ow: window.outerWidth, oh: window.outerHeight
+  };
+})()"""
+
+
+def locate_turnstile(sb):
+    """滚动 Turnstile 控件到视口内并返回其视口坐标/尺寸/窗口信息；找不到返回 None。"""
+    try:
+        js_eval(sb, _TS_SCROLL_JS)
+    except Exception:
+        pass
+    time.sleep(0.6)
+    for _ in range(3):
+        try:
+            rect = js_eval(sb, _TS_RECT_JS)
+        except Exception:
+            rect = None
+        if isinstance(rect, dict) and rect.get("w", 0) > 0 and rect.get("h", 0) > 0:
+            return rect
+        time.sleep(0.5)
+    return None
+
+
+def _click_point(rect):
+    """Turnstile 复选框位于控件左侧：标准 300x65 时约在 (x+28, y+h/2)。"""
+    px = rect["x"] + min(28.0, rect["w"] * 0.5)
+    py = rect["y"] + rect["h"] * 0.5
+    px = max(1.0, min(px, rect["vw"] - 2.0))
+    py = max(1.0, min(py, rect["vh"] - 2.0))
+    return px, py
+
+
+def _cdp_sender(sb):
+    for obj in (getattr(sb, "driver", None), sb, getattr(sb, "cdp", None)):
+        if obj is not None and hasattr(obj, "execute_cdp_cmd"):
+            return obj.execute_cdp_cmd
+    return None
+
+
+def shot_region(sb, rect, name):
+    """只截 Turnstile 控件那一块，方便判断是没点上、转圈中还是直接报错。"""
+    try:
+        send = _cdp_sender(sb)
+        if send is None:
+            return ""
+        clip = {
+            "x": max(0, rect["x"] - 8), "y": max(0, rect["y"] - 8),
+            "width": rect["w"] + 16, "height": rect["h"] + 16, "scale": 1,
+        }
+        res = send("Page.captureScreenshot", {"format": "png", "clip": clip})
+        with open(name, "wb") as f:
+            f.write(base64.b64decode(res["data"]))
+        print(f"📸 已保存控件截图: {name}")
+        return name
+    except Exception as e:
+        print(f"⚠️ 控件截图失败: {type(e).__name__}: {str(e)[:100]}")
+        return ""
+
+
+# 关键修复 2：优先用 CDP 在主页面视口坐标系里派发鼠标事件。
+# - 坐标就是 getBoundingClientRect 的视口坐标，不涉及窗口位置 / 标题栏高度 / DPI 缩放 / 是否最大化；
+# - 不受窗口焦点、被遮挡影响，Windows 桌面和 Linux Xvfb 都能用；
+# - 事件经浏览器输入管线派发，isTrusted=true，并带分步移动、悬停、按下/抬起间隔。
+def _cdp_click(sb, x, y) -> bool:
+    send = _cdp_sender(sb)
+    if send is None:
+        return False
+    try:
+        sx = x + random.uniform(-60, 60)
+        sy = y + random.uniform(-40, 40)
+        steps = random.randint(6, 10)
+        for i in range(1, steps + 1):
+            t = i / steps
+            cx = sx + (x - sx) * t + (random.uniform(-1.5, 1.5) if i < steps else 0)
+            cy = sy + (y - sy) * t + (random.uniform(-1.5, 1.5) if i < steps else 0)
+            send("Input.dispatchMouseEvent", {
+                "type": "mouseMoved", "x": round(cx, 1), "y": round(cy, 1),
+                "buttons": 0, "pointerType": "mouse",
+            })
+            time.sleep(random.uniform(0.015, 0.045))
+        time.sleep(random.uniform(0.18, 0.40))
+        send("Input.dispatchMouseEvent", {
+            "type": "mousePressed", "x": x, "y": y, "button": "left",
+            "buttons": 1, "clickCount": 1, "pointerType": "mouse",
+        })
+        time.sleep(random.uniform(0.07, 0.15))
+        send("Input.dispatchMouseEvent", {
+            "type": "mouseReleased", "x": x, "y": y, "button": "left",
+            "buttons": 0, "clickCount": 1, "pointerType": "mouse",
+        })
+        return True
+    except Exception as e:
+        print(f"⚠️ CDP 点击失败: {type(e).__name__}: {str(e)[:120]}")
+        return False
+
+
+def _builtin_click(sb) -> bool:
+    """SeleniumBase 自带的 UC GUI 点击（pyautogui 真实鼠标，内部处理 iframe 偏移）。"""
+    for name in ("uc_gui_click_cf", "uc_gui_click_captcha"):
+        fn = getattr(sb, name, None)
+        if not callable(fn):
+            continue
+        try:
+            print(f"🖱️ 调用内置 {name}() ...")
+            fn(frame="iframe", retry=False, blind=False)
+            return True
+        except TypeError:
+            try:
+                fn()
+                return True
+            except Exception as e:
+                print(f"⚠️ 内置 {name} 失败: {type(e).__name__}: {str(e)[:120]}")
+        except Exception as e:
+            print(f"⚠️ 内置 {name} 失败: {type(e).__name__}: {str(e)[:120]}")
+    try:
+        cdp = getattr(sb, "cdp", None)
+        if cdp is not None and hasattr(cdp, "click_captcha"):
+            print("🖱️ 调用内置 sb.cdp.click_captcha() ...")
+            cdp.click_captcha()
+            return True
+    except Exception as e:
+        print(f"⚠️ sb.cdp.click_captcha 失败: {type(e).__name__}: {str(e)[:120]}")
+    return False
+
+
+def _windows_activate_chrome():
+    """把 Chrome 主窗口拉到前台，避免系统级点击落在别的窗口上。"""
+    if os.name != "nt":
+        return
+    try:
+        user32 = ctypes.windll.user32
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        found = []
+
+        def _cb(hwnd, _):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            buf = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(hwnd, buf, 64)
+            if buf.value == "Chrome_WidgetWin_1" and user32.GetWindowTextLengthW(hwnd) > 0:
+                found.append(hwnd)
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        if found:
+            user32.ShowWindow(found[0], 9)  # SW_RESTORE
+            user32.SetForegroundWindow(found[0])
+            time.sleep(0.25)
+    except Exception:
+        pass
+
+
+def _windows_mouse_click(x: int, y: int) -> bool:
+    """系统级鼠标点击：分步移动（缓出曲线）+ 悬停 + 按下/抬起间隔，带少量随机抖动。"""
+    try:
+        user32 = ctypes.windll.user32
+        _windows_activate_chrome()
+
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        pt = POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        sx, sy = pt.x, pt.y
+        steps = random.randint(14, 22)
+        for i in range(1, steps + 1):
+            t = i / steps
+            e = 1 - (1 - t) ** 3
+            cx = sx + (x - sx) * e + (random.uniform(-1.2, 1.2) if i < steps else 0)
+            cy = sy + (y - sy) * e + (random.uniform(-1.2, 1.2) if i < steps else 0)
+            user32.SetCursorPos(int(cx), int(cy))
+            time.sleep(random.uniform(0.008, 0.022))
+        time.sleep(random.uniform(0.20, 0.45))
+        user32.mouse_event(0x0002, 0, 0, 0, 0)
+        time.sleep(random.uniform(0.07, 0.15))
+        user32.mouse_event(0x0004, 0, 0, 0, 0)
+        return True
+    except Exception as e:
+        print(f"⚠️ Windows 鼠标点击失败: {e}")
+        return False
+
 
 def _activate_window():
     if os.name == "nt":
+        _windows_activate_chrome()
         return
 
     for cls in ["chrome", "chromium", "Chromium", "Chrome", "google-chrome"]:
@@ -296,105 +496,118 @@ def _activate_window():
     except Exception:
         pass
 
-def _windows_mouse_click(x: int, y: int):
-    try:
-        user32 = ctypes.windll.user32
-        user32.SetCursorPos(int(x), int(y))
-        time.sleep(0.08)
-        user32.mouse_event(0x0002, 0, 0, 0, 0)
-        time.sleep(0.03)
-        user32.mouse_event(0x0004, 0, 0, 0, 0)
-    except Exception:
-        pass
 
-def _xdotool_click(x: int, y: int):
-    if os.name == "nt":
-        _windows_mouse_click(x, y)
-        return
-
+def _xdotool_click(x: int, y: int) -> bool:
     _activate_window()
     try:
-        subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)], timeout=3, stderr=subprocess.DEVNULL)
-        time.sleep(0.15)
-        subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
-    except Exception:
-        os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
-
-def turnstile_token(sb) -> str:
-    token = jsr(sb, TURNSTILE_TOKEN_JS, "")
-    return token if isinstance(token, str) else ""
-
-def _click_turnstile(sb, locate_timeout=10) -> bool:
-    coords = None
-    errors = []
-    deadline = time.time() + locate_timeout
-    while time.time() < deadline:
-        coords = jsr(sb, TS_COORDS_JS, None, errors)
-        if coords:
-            break
-        time.sleep(1)
-    if not coords:
-        print("⚠️ 无法定位 Turnstile 坐标, 打印现场诊断:")
-        diag_turnstile_dom(sb, errors)
-        return False
-
-    try:
-        wi = jsr(sb, "return '' + (window.screenX || 0) + '|' + (window.screenY || 0) + '|' +"
-                    " window.outerHeight + '|' + window.innerHeight + '|' +"
-                    " window.outerWidth + '|' + window.innerWidth;", "")
-        parts = str(wi).split("|")
-        sx, sy = int(parts[0] or 0), int(parts[1] or 0)
-        bar = int(parts[2] or 800) - int(parts[3] or 768)
-        ox = max(0, (int(parts[4] or 0) - int(parts[5] or 0)) // 2)
-        ax = int(coords["cx"]) + sx + ox
-        ay = int(coords["cy"]) + sy + bar
-        print(f"🖱️ 底层点击 Turnstile ({ax}, {ay})  [sx={sx} sy={sy} ox={ox} bar={bar}]")
-        _xdotool_click(ax, ay)
-        time.sleep(3)
+        sx, sy = x - 40, y - 30
+        r = subprocess.run(["xdotool", "getmouselocation", "--shell"], capture_output=True, text=True, timeout=3)
+        for line in (r.stdout or "").splitlines():
+            if line.startswith("X="):
+                sx = int(line[2:])
+            elif line.startswith("Y="):
+                sy = int(line[2:])
+        steps = random.randint(8, 14)
+        for i in range(1, steps + 1):
+            t = i / steps
+            e = 1 - (1 - t) ** 3
+            cx = int(sx + (x - sx) * e + (random.uniform(-1, 1) if i < steps else 0))
+            cy = int(sy + (y - sy) * e + (random.uniform(-1, 1) if i < steps else 0))
+            subprocess.run(["xdotool", "mousemove", str(cx), str(cy)], timeout=3, stderr=subprocess.DEVNULL)
+            time.sleep(random.uniform(0.010, 0.025))
+        time.sleep(random.uniform(0.20, 0.40))
+        subprocess.run(["xdotool", "mousedown", "1"], timeout=3, stderr=subprocess.DEVNULL)
+        time.sleep(random.uniform(0.07, 0.14))
+        subprocess.run(["xdotool", "mouseup", "1"], timeout=3, stderr=subprocess.DEVNULL)
         return True
     except Exception as e:
-        print(f"⚠️ 底层点击失败: {e}")
+        print(f"⚠️ xdotool 点击失败: {e}")
         return False
 
-def click_turnstile(sb) -> bool:
-    if _click_turnstile(sb):
-        return True
-    coords = jsr(sb, TS_COORDS_JS)
-    if coords:
-        try:
-            if hasattr(sb, "cdp") and hasattr(sb.cdp, "gui_click_x_y"):
-                print(f"🖱️ 坐标点击 Turnstile ({coords['cx']},{coords['cy']})")
-                sb.cdp.gui_click_x_y(int(coords["cx"]), int(coords["cy"]))
-                return True
-        except Exception as e:
-            print(f"⚠️ 坐标点击失败: {e}")
-    try:
-        if hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
-            print("🖱️ 兜底调用cdp点击 ...")
-            sb.cdp.click_captcha()
-            return True
-        print("⚠️ 当前 SeleniumBase 版本无 sb.cdp.click_captcha")
-    except Exception as e:
-        print(f"⚠️ click_captcha 出错: {e}")
-    return False
 
-def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
+def _os_click(sb, rect, x, y) -> bool:
+    """把视口坐标换算成屏幕坐标，用系统级鼠标事件点击（最后兜底）。
+    视口原点 = max(0, screenX) + 左右边框/2，max(0, screenY) + (outerHeight - innerHeight)。
+    max(0, ...) 用来兜住 Windows 最大化时 screenX/screenY 报 -8 的情况。"""
+    left = max(0.0, float(rect.get("sx") or 0)) + max(0.0, (float(rect.get("ow") or 0) - float(rect.get("vw") or 0)) / 2.0)
+    top = max(0.0, float(rect.get("sy") or 0)) + max(0.0, float(rect.get("oh") or 0) - float(rect.get("vh") or 0))
+    ax, ay = int(round(left + x)), int(round(top + y))
+    print(f"🖱️ 系统级点击 Turnstile ({ax}, {ay})  [视口({x:.0f},{y:.0f}) 窗口 left={left:.0f} top={top:.0f}]")
+    if os.name == "nt":
+        return _windows_mouse_click(ax, ay)
+    return _xdotool_click(ax, ay)
+
+
+def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=10) -> bool:
+    """等待 / 点击 Turnstile，直到拿到 token 或超时。
+
+    与旧版的关键区别：
+    - 先等 first_wait 秒（托管模式会自己通过，不需要点）；
+    - 每次点击前先把控件滚进视口，点击用视口坐标（CDP），不再手算屏幕坐标；
+    - 每次点击后给足 12 秒让 Turnstile 出 token，不再每 10 秒重复点同一个框把验证打断；
+    - 点击方式按 CDP → 内置 UC GUI → 系统级鼠标 依次降级，每次只点一下。
+    """
     if turnstile_token(sb):
+        print(f"✅ {tag}已有 token")
+        return True
+
+    n = _wait_token(sb, first_wait)
+    if n:
+        print(f"✅ {tag}自动通过 (token_len={n})")
         return True
 
     deadline = time.time() + timeout
-    next_click = time.time() + first_wait
+    tried = set()
     clicks = 0
     while time.time() < deadline:
-        if turnstile_token(sb):
-            print(f"✅ {tag}已通过(已获取 token)")
+        rect = locate_turnstile(sb)
+        if not rect:
+            print("⚠️ 未定位到 Turnstile 控件，1s 后重试...")
+            time.sleep(1)
+            continue
+
+        in_view = (rect["x"] >= -1 and rect["y"] >= -1 and
+                   rect["x"] + rect["w"] <= rect["vw"] + 1 and
+                   rect["y"] + rect["h"] <= rect["vh"] + 1)
+        if not in_view:
+            print(f"⚠️ Turnstile 控件未完全在视口内 rect=({rect['x']:.0f},{rect['y']:.0f},{rect['w']:.0f}x{rect['h']:.0f}) "
+                  f"视口={rect['vw']:.0f}x{rect['vh']:.0f}")
+
+        x, y = _click_point(rect)
+        clicks += 1
+        print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框 @ 视口({x:.0f},{y:.0f}) 控件={rect['w']:.0f}x{rect['h']:.0f} 视口={rect['vw']:.0f}x{rect['vh']:.0f}")
+
+        method = None
+        for name in ("cdp", "builtin", "os"):
+            if name in tried:
+                continue
+            if name == "cdp" and _cdp_click(sb, x, y):
+                method = "CDP 视口点击"
+            elif name == "builtin" and _builtin_click(sb):
+                method = "内置 UC GUI 点击"
+            elif name == "os" and _os_click(sb, rect, x, y):
+                method = "系统级鼠标点击"
+            if method:
+                tried.add(name)
+                break
+        if method is None:
+            tried.clear()
+            if _cdp_click(sb, x, y):
+                tried.add("cdp")
+                method = "CDP 视口点击(第 2 轮)"
+            else:
+                print("❌ 所有点击方式均不可用")
+                break
+        print(f"   ↳ 点击方式: {method}")
+
+        n = _wait_token(sb, 12)
+        if n:
+            print(f"✅ {tag}已通过 (token_len={n})")
             return True
-        if time.time() >= next_click:
-            clicks += 1
-            print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框...")
-            click_turnstile(sb)
-            next_click = time.time() + 10 + random.uniform(0, 3)
-        time.sleep(2)
+        print("⚠️ 点击后 12s 内未拿到 token，保存控件截图供排查...")
+        shot_region(sb, rect, f"turnstile_state_{clicks}.png")
+        time.sleep(random.uniform(1.0, 2.0))
+
     ok = bool(turnstile_token(sb))
     print(f"{'✅' if ok else '❌'} {tag}{'已通过' if ok else '未通过'}")
     return ok
@@ -654,6 +867,16 @@ def _open_and_fill_password_form(sb):
     return True, ts_found
 
 
+def wait_turnstile_present(sb, timeout=12):
+    """Turnstile 脚本异步渲染，轮询等待组件出现。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if jsr(sb, TURNSTILE_EXISTS_JS, False):
+            return True
+        time.sleep(1)
+    return False
+
+
 def do_password_login(sb) -> bool:
     """用 EMAIL + PASSWORD 走表单登录 bot-hosting.net"""
     print("\n🔑 通过邮箱+密码登录...")
@@ -669,7 +892,7 @@ def do_password_login(sb) -> bool:
 
             src = (sb.get_page_source() or "").lower()
             if ts_found:
-                if not solve_turnstile(sb, timeout=90, tag="登录 Turnstile", first_wait=8):
+                if not solve_turnstile(sb, timeout=90, tag="登录 Turnstile", first_wait=10):
                     # 没有 token 时绝不能提交表单：网站会跳回 /login?error=disconnect（2026-12-19 日志）
                     print("⚠️ 本轮登录页 Turnstile 未通过，准备重载登录页获取新的验证...")
                     shot(sb, f"login_turnstile_fail_{page_try}.png")
@@ -700,6 +923,10 @@ def do_password_login(sb) -> bool:
                 print("✅ Password 登录成功, 当前已到达账单页")
                 return True
             print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
+            if "error=" in current_url or "/login" in current_url:
+                shot(sb, f"login_submit_fail_{page_try}.png")
+                print("⚠️ 提交后仍停留在登录页，重载页面再试一轮...")
+                continue
             return False
 
         print("❌ 登录界面的 Turnstile 验证失败（已重载 3 次页面）")
@@ -757,34 +984,6 @@ _MODAL_JS = r"""
 """
 
 _MODAL_WORDS = ("renew", "confirm", "claim", "continue", "submit", "extend", "yes")
-
-def js_eval(sb, expr: str):
-    """兼容普通 Selenium 模式与 UC/CDP 模式执行 JS 并取回结果。
-    CDP 模式下顶层不能写 return（会报 Illegal return statement），
-    所以统一用 JSON.stringify 包一层，先试带 return，失败再试不带 return。"""
-    wrapped = f"JSON.stringify(({expr}))"
-    last_err = None
-    for code in (f"return {wrapped};", wrapped):
-        try:
-            res = sb.execute_script(code)
-            if res is None:
-                continue
-            if isinstance(res, str):
-                try:
-                    return json.loads(res)
-                except Exception:
-                    return res
-            return res
-        except Exception as e:
-            last_err = e
-    cdp = getattr(sb, "cdp", None)
-    if cdp is not None and hasattr(cdp, "evaluate"):
-        try:
-            res = cdp.evaluate(wrapped)
-            return json.loads(res) if isinstance(res, str) else res
-        except Exception as e:
-            last_err = e
-    raise RuntimeError(str(last_err).splitlines()[0] if last_err else "JS 无返回值")
 
 
 _CLICK_JS = r"""
